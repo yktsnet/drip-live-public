@@ -111,8 +111,8 @@ def _calc_net_lot(sent_path: Path, new_direction: str, new_lot: float) -> float:
 def _error_reason(resp) -> str | None:
     """Extract only the failure reason from the broker response.
 
-    Keeping the whole response in state could include connection details, so take
-    only the code and message, and truncate the length.
+    The whole response could carry connection details into state, so keep only
+    the code and message, truncated.
     """
     if not isinstance(resp, dict):
         return str(resp)[:200] or None
