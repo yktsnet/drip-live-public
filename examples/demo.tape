@@ -1,7 +1,7 @@
 # VHS demo: drip-live
-# Generate: at the repo root, `nix-shell --run 'vhs examples/demo.tape'` (shell.nix supplies the python environment; vhs is already installed by home.nix)
-# What to show: even after a full round from synthetic bars through judgment to the order gate, the default dry_run
-#               only leaves dry_run: true in the send record (not connected to the broker)
+# Generate: run `nix-shell --run 'vhs examples/demo.tape'` at the repo root (shell.nix supplies the python environment; home.nix already installs vhs)
+# Shows: a full pass from synthetic bars through the decision to the order gate. With the default dry_run,
+#        the send record just gets dry_run: true (no broker connection)
 # Target length: about 10 seconds
 
 Output examples/demo.gif
