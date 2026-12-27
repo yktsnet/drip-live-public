@@ -1,7 +1,7 @@
 """End-of-day forced close: flatten everything at the session cutoff.
 
-Runs once per day from a systemd timer; the day key in ``state/eod.jsonl``
-makes reruns idempotent.
+Runs every 5 minutes for an hour from the session end. Once a close has
+succeeded, the day key in ``state/eod.jsonl`` makes the remaining runs no-ops.
 """
 from __future__ import annotations
 
@@ -33,13 +33,15 @@ def _format_time_utc(ts: datetime.datetime) -> str:
 def _is_done(path: Path, key: str) -> bool:
     if not path.exists():
         return False
+    end_hour = int(os.environ.get("SESSION_END_HOUR_UTC", "17"))
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
         try:
             rec = json.loads(line)
-            if rec.get("key") == key:
+            # A close that ran before the session end says nothing about positions opened after it
+            if rec.get("key") == key and rec["extra"]["ok"] and int(rec["ts"][11:13]) >= end_hour:
                 return True
         except Exception:
             continue
@@ -70,6 +72,7 @@ def _close_all() -> bool:
         reason = str(e).split()[0] if str(e).strip() else "error"
         if reason in ("NoPos", "NoAmt"):
             return True
+        print(f"eod_close: close failed: {e}", file=sys.stderr)
         return False
 
 

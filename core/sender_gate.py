@@ -1,17 +1,25 @@
 """Send the latest signal to the broker, exactly once per decision slot.
 
 Safety layers, in order: the ``time_utc`` dedupe against ``sent.jsonl``
-(idempotency), the ``ENABLE_EXEC_REQUESTS`` gate (dry_run by default), and
+(idempotency), the expiry of old signals, the ``ENABLE_EXEC_REQUESTS`` gate (dry_run by default), and
 the OCO bracket placed right after a filled entry.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import sys
 from pathlib import Path
 
 from lib import broker_client, env_auth, oco_manager, paths, token_io
+
+# Decisions come every 30 minutes, so a signal is void once the next slot arrives
+SIGNAL_TTL = datetime.timedelta(minutes=30)
+
+
+def _now_utc() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
 
 
 def _load_app_env() -> dict:
@@ -100,13 +108,28 @@ def _calc_net_lot(sent_path: Path, new_direction: str, new_lot: float) -> float:
     return net + new_direction_sign * new_lot
 
 
-def _place_order(signal: dict, dry_run: bool, account_key: str | None) -> tuple[bool, int]:
+def _error_reason(resp) -> str | None:
+    """Extract only the failure reason from the broker response.
+
+    Keeping the whole response in state could include connection details, so take
+    only the code and message, and truncate the length.
+    """
+    if not isinstance(resp, dict):
+        return str(resp)[:200] or None
+    detail = resp.get("ErrorInfo") if isinstance(resp.get("ErrorInfo"), dict) else resp
+    parts = [str(detail[key]) for key in ("ErrorCode", "Message") if detail.get(key)]
+    return " / ".join(parts)[:200] or None
+
+
+def _place_order(
+    signal: dict, dry_run: bool, account_key: str | None
+) -> tuple[bool, int, str | None]:
     if dry_run:
-        return True, 0
+        return True, 0, None
 
     try:
         token = token_io.get_access_token()
-        status_code, _resp = broker_client.place_market_order(
+        status_code, resp = broker_client.place_market_order(
             token,
             signal["lot"],
             signal["direction"],
@@ -115,9 +138,17 @@ def _place_order(signal: dict, dry_run: bool, account_key: str | None) -> tuple[
         )
     except Exception as exc:
         print(f"sender_gate: place_market_order error: {exc}", file=sys.stderr)
-        return False, 0
+        return False, 0, f"exception: {exc}"[:200]
 
-    return status_code in (200, 201), status_code
+    if status_code in (200, 201):
+        return True, status_code, None
+
+    reason = _error_reason(resp)
+    print(
+        f"sender_gate: order rejected status={status_code} {reason or '(no detail)'}",
+        file=sys.stderr,
+    )
+    return False, status_code, reason
 
 
 def send_latest_signal() -> dict | None:
@@ -133,11 +164,16 @@ def send_latest_signal() -> dict | None:
     if _already_sent(sent_path, time_utc):
         return None
 
+    slot = datetime.datetime.fromisoformat(time_utc.replace("Z", "+00:00"))
+    if _now_utc() - slot >= SIGNAL_TTL:
+        print(f"sender_gate: signal {time_utc} expired, not sent")
+        return None
+
     trade_cfg = env_auth.load_trade_env()
     account_key = trade_cfg.get("ACCOUNT_KEY")
     app_cfg = _load_app_env()
     dry_run = int(app_cfg.get("ENABLE_EXEC_REQUESTS", "0")) != 1
-    success, status_code = _place_order(signal, dry_run, account_key)
+    success, status_code, error = _place_order(signal, dry_run, account_key)
 
     sent_record = {
         "time_utc": signal["time_utc"],
@@ -150,6 +186,8 @@ def send_latest_signal() -> dict | None:
         if success and not dry_run
         else None,
     }
+    if error:
+        sent_record["error"] = error
     _append_sent(sent_path, sent_record)
 
     if not success:
@@ -159,14 +197,25 @@ def send_latest_signal() -> dict | None:
         try:
             res = oco_manager.ensure()
             print(f"sender_gate: oco_ensure result={res}")
+            if isinstance(res, dict) and res.get("status") == "error":
+                sent_record["oco_error"] = res.get("reason")
         except Exception as exc:
-            print(f"sender_gate: oco_ensure error: {exc}")
+            sent_record["oco_error"] = str(exc) or type(exc).__name__
+        if sent_record.get("oco_error"):
+            print(
+                f"sender_gate: position may have no stop: {sent_record['oco_error']}",
+                file=sys.stderr,
+            )
 
     return sent_record
 
 
 def main() -> int:
-    send_latest_signal()
+    record = send_latest_signal()
+    # Returning 0 on failure leaves nothing in the journal, so systemd sees success even
+    # while orders keep being rejected. The calling orchestrator passes the exit code through.
+    if record and (record.get("status") == "fail" or record.get("oco_error")):
+        return 1
     return 0
 
 

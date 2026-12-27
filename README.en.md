@@ -80,6 +80,8 @@ flowchart TD
 - **dry_run by default**: `ENABLE_EXEC_REQUESTS=0` is the default. Switching to live is one line in an env file, no restart required. If you forget to switch, it fails toward not trading
 - **Layered fail-safes**: an OCO (TP/SL) bracket placed right after entry, a forced end-of-day close at the session cutoff, and an external kill switch. If any one layer dies, the others still flatten the position
 - **Kill switch**: append one line to `state/halt_flags.jsonl` and signal generation stops while open positions are force-closed within 5 minutes. The writer can be an anomaly detector or a human with a text editor — that minimal interface is the point
+- **Never report failure as success**: when positions cannot be queried, that is a failure, not "no positions", and existing stop orders are left alone. A forced close is retried until it succeeds, and a stop order that cannot be placed is a failure
+- **Signals expire**: a signal is not sent once 30 minutes have passed since its decision slot
 - **Operational discipline**: every state file is written atomically (`.tmp` → `os.replace`) and append-only. EOD and the kill-switch check are themselves idempotent via date keys and slot keys
 
 ## Tech Stack
@@ -171,7 +173,7 @@ services.drip-live = {
   marketDataRoot = "/home/youruser/market_data";
   orchestrator = true;   # Mon-Fri, every 30 min during the session
   haltCheck = true;      # Mon-Fri, every 5 min
-  eodClose = true;       # Mon-Fri, at session end
+  eodClose = true;       # Mon-Fri, every 5 min for an hour from session end, until it succeeds
   tokenRefresh = true;   # every 5 min, always
   fetchBars = true;      # every 5 min, always
 };
@@ -183,4 +185,4 @@ services.drip-live = {
 nix-shell --run "PYTHONPATH=. pytest tests -q"   # without Nix: pip install -r requirements.txt pytest
 ```
 
-The tests cover the idempotent send gate, kill-switch evaluation, bar loading, and the strategy's decision gates — all against temporary directories and synthetic data (no network, no credentials). CI runs the same suite.
+The tests cover the idempotent send gate, forced close, stop placement, kill-switch evaluation, bar loading, and the strategy's decision gates — all against temporary directories and synthetic data (no network, no credentials). CI runs the same suite.

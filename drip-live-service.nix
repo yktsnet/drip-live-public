@@ -21,12 +21,14 @@ let
     "DRIP_LIVE_DATA=${cfg.dataRoot}"
     "MARKET_DATA=${cfg.marketDataRoot}"
     "BT_DYNAMIC_CONFIG=${cfg.dataRoot}/env/config.json"
+    "SESSION_END_HOUR_UTC=${toString cfg.sessionEndHourUtc}"
   ];
 
+  # No wantedBy: only the timers start these. Starting them with the user session or on a rebuild would
+  # close positions or decide an entry at an arbitrary time
   mkOneshot = name: script: enabled: lib.mkIf enabled {
     description = "drip-live ${name}";
     after = [ "network-online.target" ];
-    wantedBy = [ "default.target" ];
     serviceConfig = {
       Type = "oneshot";
       Environment = commonEnvironment;
@@ -93,7 +95,6 @@ in
       drip-live-token-refresh = lib.mkIf cfg.tokenRefresh {
         description = "drip-live token refresh";
         after = [ "network-online.target" ];
-        wantedBy = [ "default.target" ];
         serviceConfig = {
           Type = "oneshot";
           Environment = commonEnvironment;
@@ -110,8 +111,9 @@ in
         "Mon..Fri 00..${toString (cfg.sessionEndHourUtc - 1)}:5/30:00 UTC" cfg.orchestrator;
       # kill switch and data/token freshness: every 5 minutes
       drip-live-halt-check = mkTimer "halt check" "Mon..Fri *:0/5:00 UTC" cfg.haltCheck;
+      # retried every 5 minutes for an hour; runs after a success do nothing
       drip-live-eod-close = mkTimer "EOD close"
-        "Mon..Fri ${toString cfg.sessionEndHourUtc}:00:00 UTC" cfg.eodClose;
+        "Mon..Fri ${toString cfg.sessionEndHourUtc}:0/5:00 UTC" cfg.eodClose;
       drip-live-token-refresh = mkTimer "token refresh" "*:0/5:00 UTC" cfg.tokenRefresh;
       drip-live-fetch-bars = mkTimer "fetch bars" "*:0/5:00 UTC" cfg.fetchBars;
     };

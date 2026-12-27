@@ -67,10 +67,8 @@ class ChartClient:
                 if e.code == 401 and attempt == 0:
                     self._reload_token()
                     continue
-                return {}
-            except Exception:
-                return {}
-        return {}
+                # Raise instead of returning an empty result: callers cannot tell it from "no bars"
+                raise
 
     def get_chart_data(self, instrument_id, time_spec, count=None, horizon=1):
         params = {

@@ -36,8 +36,11 @@ def load_token() -> dict:
 def save_token(token_data: dict) -> None:
     p = get_token_file_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
+    # Other jobs read this file in the same second it is refreshed, so never leave it half-written
+    tmp = f"{p}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(token_data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, p)
 
 
 def get_access_token() -> str:

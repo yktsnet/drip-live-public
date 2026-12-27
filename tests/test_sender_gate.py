@@ -1,9 +1,19 @@
+import datetime
 import json
+
+import pytest
 
 from core import sender_gate
 
 
+def _at(monkeypatch, time_utc):
+    now = datetime.datetime.fromisoformat(time_utc.replace("Z", "+00:00"))
+    monkeypatch.setattr(sender_gate, "_now_utc", lambda: now)
+
+
 def _setup_dirs(tmp_path, monkeypatch):
+    # The orchestrator starts 5 minutes after the slot
+    _at(monkeypatch, "2026-01-05T09:05:00Z")
     monkeypatch.setenv("DRIP_LIVE_DATA", str(tmp_path))
     (tmp_path / "state").mkdir(parents=True, exist_ok=True)
     (tmp_path / "env").mkdir(parents=True, exist_ok=True)
@@ -78,3 +88,66 @@ def test_calc_net_lot_ignores_dry_run_and_failures(tmp_path, monkeypatch):
 
     net = sender_gate._calc_net_lot(sent, "BUY", 0.1)
     assert abs(net - 0.25) < 1e-9
+
+
+def _force_live(tmp_path, monkeypatch):
+    (tmp_path / "env" / ".env.drip_live").write_text(
+        "ENABLE_EXEC_REQUESTS=1\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(sender_gate.env_auth, "load_trade_env", lambda: {"ACCOUNT_KEY": "K"})
+    monkeypatch.setattr(sender_gate.token_io, "get_access_token", lambda: "T")
+
+
+def test_rejected_order_records_reason_and_exits_non_zero(tmp_path, monkeypatch, capsys):
+    _setup_dirs(tmp_path, monkeypatch)
+    _write_signal(tmp_path, SIGNAL)
+    _force_live(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sender_gate.broker_client,
+        "place_market_order",
+        lambda *a, **k: (400, {"ErrorCode": "TooSmall", "Message": "below minimum size"}),
+    )
+
+    assert sender_gate.main() == 1
+
+    rec = json.loads((tmp_path / "state" / "sent.jsonl").read_text().splitlines()[-1])
+    assert rec["status"] == "fail" and rec["status_code"] == 400
+    assert "TooSmall" in rec["error"] and "below minimum size" in rec["error"]
+    # The only clue that reaches the journal, so it must also go to stderr
+    assert "400" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure", ["rejected", "exception"])
+def test_missing_stop_exits_non_zero(tmp_path, monkeypatch, capsys, failure):
+    def ensure():
+        if failure == "exception":
+            raise RuntimeError("unreachable")
+        return {"status": "error", "reason": "stop_not_placed"}
+
+    _setup_dirs(tmp_path, monkeypatch)
+    _write_signal(tmp_path, SIGNAL)
+    _force_live(tmp_path, monkeypatch)
+    monkeypatch.setattr(sender_gate.broker_client, "place_market_order", lambda *a, **k: (200, {}))
+    monkeypatch.setattr(sender_gate.oco_manager, "ensure", ensure)
+
+    assert sender_gate.main() == 1
+    assert "no stop" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "now, sent", [("2026-01-05T09:29:59Z", 1), ("2026-01-05T09:30:00Z", 0), ("2026-01-06T09:05:00Z", 0)]
+)
+def test_expired_signal_is_not_sent(tmp_path, monkeypatch, now, sent):
+    _setup_dirs(tmp_path, monkeypatch)
+    _at(monkeypatch, now)
+    _write_signal(tmp_path, SIGNAL)
+    _force_live(tmp_path, monkeypatch)
+    orders = []
+    monkeypatch.setattr(
+        sender_gate.broker_client, "place_market_order", lambda *a, **k: orders.append(1) or (200, {})
+    )
+    monkeypatch.setattr(sender_gate.oco_manager, "ensure", lambda: "noop")
+
+    sender_gate.send_latest_signal()
+
+    assert len(orders) == sent
