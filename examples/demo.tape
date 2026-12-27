@@ -1,8 +1,8 @@
 # VHS demo: drip-live
-# 生成: リポルートで `nix-shell --run 'vhs examples/demo.tape'`（shell.nix が python 環境を供給、vhs は home.nix 導入済み）
-# 示したいこと: 合成バーから判定→発注ゲートまで一周しても、既定 dry_run のため
-#               送信記録に dry_run: true が残るだけ（ブローカー非接続）
-# 尺規範: 10秒前後
+# Generate: at the repo root, `nix-shell --run 'vhs examples/demo.tape'` (shell.nix supplies the python environment; vhs is already installed by home.nix)
+# What to show: even after a full round from synthetic bars through judgment to the order gate, the default dry_run
+#               only leaves dry_run: true in the send record (not connected to the broker)
+# Target length: about 10 seconds
 
 Output examples/demo.gif
 
