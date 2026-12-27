@@ -1,49 +1,49 @@
-[🇯🇵 日本語](design-decisions.md) | [🇬🇧 English](design-decisions.en.md)
+[🇬🇧 English](design-decisions.md) | [🇯🇵 日本語](design-decisions.ja.md)
 
 # Design Decisions
 
-実行層の設計判断の全文。要点は [README](../README.md#design-decisions) にある。
+The full design log of the execution layer. Highlights are in the [README](../README.md#design-decisions).
 
-## 判定と発注を分離する
+## Separate decisions from orders
 
-`build_signal`（判定）はブローカーに一切接続せず、`sender_gate`（発注）は判定をしない。間をつなぐのは追記専用の `signal.jsonl` だけ。判定は資格情報なしで検証・再現でき、発注だけを止める（dry_run）ことも、判定だけを回して観察することもできる。実行層のどこに問題があるかを、層の境界で切り分けられる。
+`build_signal` (decisions) never connects to the broker; `sender_gate` (orders) never decides. The only thing between them is the append-only `signal.jsonl`. Decisions can be verified and reproduced without credentials; orders alone can be disabled (dry_run); decisions alone can run for observation. When something goes wrong, the layer boundary tells you where.
 
-## バックテストと本番を同一の判定にする
+## One decision, shared by backtest and production
 
-戦略判定はバックテストエンジンのパッケージにある同じ関数を、同じ config JSON で呼ぶ。実行層に判定ロジックの複製やアレンジを置かない。
+Strategy decisions call the same functions from the backtest engine's package with the same config JSON. The execution layer holds no copy or variation of the decision logic.
 
-この一致は判定コードだけでなく約定条件にも及ぶ。バックテストは「指標はバー N 確定時点、エントリーはバー N+1 の open」という1本ずらしで組んであるが、これは先読みバイアスを防ぐ形であると同時に、本番では5分足が瞬時に確定しないという現実に合わせた形でもある。ずらしてあるからこそ本番は確定済みバーで判定し、次のバーの頭で発注でき、バックテストの想定とずれない。セッション終了時の強制決済（EOD）もエンジン側と同じ切り方をする。検証した式と運用する式が違えば、検証の意味がない。
+The identity extends beyond code to fill conditions. The backtest is built on a one-bar shift — indicators at bar N's close, entry at bar N+1's open. That kills lookahead bias, and it also matches the live reality that a 5-minute bar is not final the instant it ends: because of the shift, production decides on a completed bar and fills at the head of the next one, exactly as the backtest assumes. The forced end-of-session close (EOD) cuts the same way the engine does. If the formula you validated differs from the formula you run, the validation meant nothing.
 
-## 建玉はブローカーに問う
+## Ask the broker for the position
 
-初期実装はローカルに建玉状態（position ファイル）を持ち、オープン中はシグナルをブロックしていた。本番で分かったのは、ローカルで建玉を計算・保持するのは一見簡単に見えてロジックが難しすぎるということ（TP/SL 約定をいつ検知してクリアするか、部分約定・失敗をどう反映するか）。ブローカーに直接問う方が単純で正確である。
+The first implementation kept local position state (a position file) and blocked signals while a position was open. What production taught us is that computing and holding position state locally looks easy and is far too hard to get right — when do you detect the TP/SL fill and clear the state? how do you reflect partial fills and failures? Asking the broker directly is simpler and correct.
 
-そこで建玉状態のローカル保持を廃止した。条件を満たしたら毎回エントリーし、ネットアウトはブローカーが処理する。OCO の配置量も送信履歴からでなく、API が返す現在の建玉から計算する。
+So local position state was removed. Every signal enters; the broker handles netting. OCO quantities are computed not from the send history but from the position the API reports.
 
-## OCO は約定後に照合して揃える
+## OCO reconciles after the fill
 
-TP/SL は「エントリーと同時に置いて終わり」ではなく、`oco_manager.ensure()` が現在の建玉と突き合わせて毎回揃える: 建玉量と合わない古い注文を取り消し、足りないブラケットだけを置き、建玉がなければ孤児注文を掃除する。配置済みであることを信じず、実行のたびに正しい状態へ収束させるため、途中失敗・レート制限・手動介入があっても次の実行で自己修復する。
+TP/SL is not "place once at entry and forget". On every run, `oco_manager.ensure()` compares the working orders against the current net position: it cancels stale orders whose size no longer matches, places only the missing bracket legs, and sweeps orphan orders when there is no position. Nothing placed is ever trusted; each run converges toward the correct state, so partial failures, rate limits, and manual intervention all self-heal on the next run.
 
-## 常駐プロセスを持たない
+## No resident processes
 
-すべてのスクリプトは systemd timer から oneshot で起動され、走り切って終了する。常駐デーモンには「死んでいるのに誰も気づかない」という状態があるが、oneshot にはそれがない（timer の `Persistent=true` が取りこぼしも補完する）。
+Every script is started oneshot by a systemd timer, runs to completion, and exits. A resident daemon has a failure mode where it is dead and nobody notices; oneshot has none (and the timers' `Persistent=true` backfills missed runs).
 
-同時実行の防御はロックでなく冪等キーで行う。発注は判定スロット（`time_utc`）、EOD は日付、キルスイッチ実行は5分スロットをキーに、処理前に既存記録と照合する。重複起動しても二度目は何もしない。
+Concurrency is defended with idempotency keys, not locks: orders key on the decision slot (`time_utc`), EOD on the date, the kill-switch action on a 5-minute slot — each checked against the existing record before acting. A duplicate invocation does nothing.
 
-## 状態は追記専用の JSONL
+## State is append-only JSONL
 
-シグナル・送信記録・決済記録はすべて追記専用の JSONL ファイルで、書き込みは `.tmp` → `os.replace` の atomic write。DB を持たないので、監査は `grep` と `tail` で済み、復旧は「ファイルを見る」以上のことがない。追記専用だから記録の改変がなく、冪等キーの照合台帳をそのまま兼ねる。
+Signals, send records, and close records are append-only JSONL files, written atomically (`.tmp` → `os.replace`). With no database, auditing is `grep` and `tail`, and recovery never amounts to more than reading a file. Because records are never rewritten, the files double as the ledger the idempotency keys are checked against.
 
-## 壊れ方を常に安全側に倒す
+## Fail toward safety
 
-- 発注ゲートの既定は dry_run（`ENABLE_EXEC_REQUESTS=0`）。切替を忘れて動かしても「発注されない」側に倒れる
-- 建玉を閉じる装置は三層（約定直後の OCO・セッション終了の EOD・外部キルスイッチ）。どれか一つが死んでも残りが閉じる
-- キルスイッチはフラグファイル1行という最小のインターフェースにした。書き込むのが異常検知システムでも、深夜にエディタを開いた人間でもよい。止める手段の敷居を上げない
+- The order gate defaults to dry_run (`ENABLE_EXEC_REQUESTS=0`). Run it forgetting the switch and it fails toward not trading
+- Three independent layers close positions: the OCO right after the fill, the EOD close at session end, and the external kill switch. Any one can die; the others still flatten
+- The kill switch is a one-line flag file — the smallest possible interface. The writer can be a detection system or a human with an editor at 3 a.m. The barrier to stopping is kept at zero
 
-## ロットは連続式で「初動ほど厚く」
+## Continuous sizing: heavier the earlier the trend
 
-ロットは `LOT_BASE × (トレンド強度の直近平均 / 現在値)`。トレンド強度が低い（＝初動に近い）ほど厚く張る。初期実装は3段階のステップ関数だったが、2つの境界値と3つのロット値という調整ツマミを抱えることになるため、ツマミのない連続式に置き換えた。式は公開されるが、基準ロットと判定パラメータは外部注入である。
+Lot size is `LOT_BASE × (recent mean of trend strength / current value)`: the weaker the trend reading (the earlier the move), the larger the size. The first implementation was a 3-step function, which meant carrying two boundary values and three lot values as tuning knobs; it was replaced with a knob-free continuous form. The formula is public; the base lot and decision parameters are injected.
 
-## 把握しきれる大きさに保つ
+## Keep it small enough to hold in your head
 
-この実行層には前身がある。責務を細かく分解した多段パイプラインと常駐監視を備えた、機能的には完成度の高い系だったが、全体を頭に載せられなくなった時点で、直すのも信じるのも難しくなった。実弾を任せる系は、機能の網羅より「一人の人間がいつでも全体を読み切れること」を優先する——本リポの判定・発注・決済・失敗時の挙動は、コードを一晩読めば全部追える大きさに収めてある。上の各判断（分離・oneshot・JSONL・ツマミの削除）はすべてこの基準の帰結でもある。
+This execution layer has a predecessor: a functionally complete system with a finely decomposed multi-stage pipeline and resident monitoring. The moment it no longer fit in one head, it became hard to fix and hard to trust. A system entrusted with real money should prioritize one person being able to read all of it, at any time, over feature coverage — the decisions, orders, closes, and failure behavior in this repository fit in one evening of reading. Every decision above (the separation, oneshot, JSONL, deleting knobs) is also a consequence of this rule.
