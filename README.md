@@ -1,128 +1,128 @@
-[🇯🇵 日本語](README.md) | [🇬🇧 English](README.en.md)
+[🇬🇧 English](README.md) | [🇯🇵 日本語](README.ja.md)
 
 # drip-live
 
 [![CI](https://github.com/yktsnet/drip-live-public/actions/workflows/ci.yml/badge.svg)](https://github.com/yktsnet/drip-live-public/actions/workflows/ci.yml)
 
-バックテストで検証した戦略を、**同一の判定コード・同一の config のまま**実弾に接続する実行層。判定はブローカーに触れず、実行層が足すのはロット計算と安全装置（冪等な発注ゲート・照合型 OCO・EOD 決済・キルスイッチ）だけである。検証した式と運用する式を一致させたまま、systemd timer で無人運転する。
+A live execution layer that connects a backtest-validated strategy to a broker's OpenAPI **with the same decision code and the same config**. Decisions never touch the broker; all the execution layer adds is lot sizing and safety devices — an idempotent order gate, reconciling OCO, EOD close, and a kill switch. The formula you validated and the formula you run stay identical, unattended on systemd timers.
 
-> **免責**: 本リポジトリは自動売買の運用設計を示す参照実装であり、投資助言ではない。実弾での利用は自己責任で行うこと。既定は dry_run（発注しない）であり、実発注には明示的な切替が必要。
+> **Disclaimer**: This repository is a reference implementation of trading-operations design, not investment advice. Use with real money at your own risk. The default mode is dry_run (no orders are sent); live trading requires an explicit switch.
 
 ![demo](examples/demo.gif)
 
-（デモは合成データ × 説明用ダミー設定。`nix-shell --run 'vhs examples/demo.tape'` で再生成できる）
+(The demo runs on synthetic data with didactic placeholder settings. Regenerate with `nix-shell --run 'vhs examples/demo.tape'`.)
 
 ## Quick Start
 
-資格情報もネットワークも不要で、合成データからパイプラインを一周できる。
+You can run the whole pipeline from synthetic data — no credentials, no network.
 
 ```bash
-pip install -r requirements.txt   # Nix 環境なら: nix-shell
+pip install -r requirements.txt   # on Nix: nix-shell
 
 export DRIP_LIVE_DATA=~/drip_live_data
 export MARKET_DATA=~/market_data
 export BT_DYNAMIC_CONFIG=examples/config.json
 export PYTHONPATH=.
 
-python examples/generate_bars.py   # 合成5分足を生成
-python core/orchestrator.py        # 判定 → 発注ゲート（既定 dry_run）
+python examples/generate_bars.py   # generate synthetic 5-minute bars
+python core/orchestrator.py        # decision -> order gate (dry_run by default)
 
-cat $DRIP_LIVE_DATA/state/signal.jsonl   # 戦略判定の出力
-cat $DRIP_LIVE_DATA/state/sent.jsonl     # dry_run=true の送信記録
+cat $DRIP_LIVE_DATA/state/signal.jsonl   # strategy decisions
+cat $DRIP_LIVE_DATA/state/sent.jsonl     # send records with dry_run=true
 ```
 
 ## Architecture
 
-シグナル生成（`build_signal`）と発注（`sender_gate`）は意図的に分離している。前者はブローカーに一切接続しないため資格情報なしで検証でき、間をつなぐのは追記専用の `signal.jsonl` だけである。
+Signal generation (`build_signal`) and order sending (`sender_gate`) are deliberately separated. The former never talks to the broker, so it can be verified without credentials; the only thing between them is the append-only `signal.jsonl`.
 
-以下は発注までの主経路。停止・強制決済の経路は [Safety Design](#safety-design) の図に分けてある。
+Below is the main path up to order submission. The halt and force-close paths are split out into the diagram under [Safety Design](#safety-design).
 
 ```mermaid
 flowchart TD
-    subgraph offline["資格情報なしで動く"]
+    subgraph offline["runs without credentials"]
         BARS[("📈 bars/*.jsonl")] --> BS["🧠 build_signal<br/>decide()"]
     end
 
-    BS --> SIG[/"📝 signal.jsonl<br/>追記専用・唯一の接点"/]
+    BS --> SIG[/"📝 signal.jsonl<br/>append-only, the only contact point"/]
 
-    subgraph online["ブローカーに接続する"]
+    subgraph online["talks to the broker"]
         SG{"🚦 sender_gate"} --> SENT[("📒 sent.jsonl")]
     end
 
     SIG --> SG
-    SG -->|"同スロット送信済み / dry_run"| SKIP(["⏸️ 発注しない"])
-    SG -->|"未送信 かつ 実発注 ON"| BROKER[("🏦 Broker OpenAPI")]
+    SG -->|"slot already sent / dry_run"| SKIP(["⏸️ no order"])
+    SG -->|"unsent and live trading ON"| BROKER[("🏦 Broker OpenAPI")]
 ```
 
-各段は systemd の oneshot timer が駆動する（`fetch_bars` 5分・`orchestrator` 30分・`token_refresh` 5分）。`fetch_bars` が `bars/*.jsonl` を更新し、`token_refresh` が `tokens/` を維持する。
+Each stage is driven by a systemd oneshot timer (`fetch_bars` every 5 min, `orchestrator` every 30 min, `token_refresh` every 5 min). `fetch_bars` keeps `bars/*.jsonl` current and `token_refresh` maintains `tokens/`.
 
 ## Safety Design
 
-このリポの本体。戦略が正しくても実行層が壊れていれば資金は守れない。実弾で守っている不変条件を、そのままコードとテストで公開している。
+This is the heart of the repository. Even a correct strategy loses money if the execution layer is broken. The invariants protecting real funds are published as-is, with the code and tests that enforce them.
 
-建玉を閉じる経路は独立に3つある。どれか一つが死んでも残りが閉じる。
+Three independent paths can close an open position. If any one of them fails, the others still close it.
 
 ```mermaid
 flowchart TD
-    POS(["💼 建玉あり"])
-    POS --> OCO{{"🎯 oco_manager<br/>エントリー直後に TP/SL"}}
-    POS --> EOD{{"🌙 eod_close<br/>セッション終了時"}}
-    POS --> HC{{"⏱️ halt_check<br/>5分ごと"}}
-    HALT[/"🛑 halt_flags.jsonl に1行追記"/] -.->|"停止フラグ"| HC
-    HALT -.->|"シグナル生成も止まる"| BS["🧠 build_signal"]
-    OCO --> CLOSED[("✅ 建玉が閉じる")]
+    POS(["💼 open position"])
+    POS --> OCO{{"🎯 oco_manager<br/>TP/SL right after entry"}}
+    POS --> EOD{{"🌙 eod_close<br/>at session end"}}
+    POS --> HC{{"⏱️ halt_check<br/>every 5 min"}}
+    HALT[/"🛑 append one line to halt_flags.jsonl"/] -.->|"halt flag"| HC
+    HALT -.->|"signal generation stops too"| BS["🧠 build_signal"]
+    OCO --> CLOSED[("✅ position closed")]
     EOD --> FC["🚨 force_close"]
     HC --> FC
     FC --> CLOSED
 ```
 
-- **冪等性**: `sender_gate` は送信済み記録（`sent.jsonl`）と判定スロット（`time_utc`）を照合し、同じスロットでは二度発注しない。timer の再実行・手動実行が重なっても安全
-- **dry_run 既定**: `ENABLE_EXEC_REQUESTS=0` が既定。実発注への切替は env ファイル1行で、再起動不要。切替を忘れて動かしても発注されない側に倒れる
-- **多層フェイルセーフ**: エントリー直後の OCO（TP/SL）自動配置、セッション終了時の EOD 強制決済、外部キルスイッチの三段構え。どれか一つが死んでも残りが建玉を閉じる
-- **キルスイッチ**: `state/halt_flags.jsonl` に1行追記すればシグナル生成が止まり、建玉は5分以内に強制決済される。書き込むのが異常検知システムでもエディタを開いた人間でもよい、という最小のインターフェースにしてある
-- **失敗を成功にしない**: 建玉を照会できないときは「建玉なし」とみなさず失敗を返し、置いてある損切り注文にも触らない。強制決済は成功するまで再試行し、損切り注文を置けなければ失敗を返す
-- **シグナルの期限**: 判定時刻から30分たったシグナルは発注しない
-- **運用の規律**: 状態ファイルはすべて atomic write（`.tmp` → `os.replace`）・追記専用。EOD とキルスイッチも日付キー・スロットキーで冪等
+- **Idempotency**: `sender_gate` checks the decision slot (`time_utc`) against the send log (`sent.jsonl`) and never sends the same slot twice. Overlapping timer runs and manual reruns are safe
+- **dry_run by default**: `ENABLE_EXEC_REQUESTS=0` is the default. Switching to live is one line in an env file, no restart required. If you forget to switch, it fails toward not trading
+- **Layered fail-safes**: an OCO (TP/SL) bracket placed right after entry, a forced end-of-day close at the session cutoff, and an external kill switch. If any one layer dies, the others still flatten the position
+- **Kill switch**: append one line to `state/halt_flags.jsonl` and signal generation stops while open positions are force-closed within 5 minutes. The writer can be an anomaly detector or a human with a text editor — that minimal interface is the point
+- **Never report failure as success**: when positions cannot be queried, that is a failure, not "no positions", and existing stop orders are left alone. A forced close is retried until it succeeds, and a stop order that cannot be placed is a failure
+- **Signals expire**: a signal is not sent once 30 minutes have passed since its decision slot
+- **Operational discipline**: every state file is written atomically (`.tmp` → `os.replace`) and append-only. EOD and the kill-switch check are themselves idempotent via date keys and slot keys
 
 ## Tech Stack
 
 | Layer | Technology | Reason |
 |---|---|---|
-| 戦略判定 | バックテストエンジンのパッケージ（参照実装は PyPI の [bt-dynamic](https://pypi.org/project/bt-dynamic/)） | バックテストと同一コード・同一 config で本番判定する。研究と本番の乖離を仕組みで塞ぐ |
-| データ処理 | Python + pandas | バックテストエンジンの指標計算と同じ基盤。実行層に独自の数値処理を持ち込まない |
-| ブローカー API | 標準ライブラリのみ（urllib） | 発注経路の依存を最小化する。requests 等の外部依存は障害点と供給網リスクになる |
-| スケジューリング | systemd timer（oneshot） | 常駐プロセスを持たない。プロセスが死んでいる状態がない・状態はすべてファイルにある |
-| サービス定義 | Nix (`drip-live-service.nix`) | timer・環境変数・依存 Python 環境を宣言的に固定し、ホストへ再現可能に配備する |
-| 状態管理 | JSONL（追記専用） | grep / tail で監査できる。DB を持たないことで復旧とデバッグが単純になる |
+| Strategy decisions | The backtest engine's package (the reference implementation uses [bt-dynamic](https://pypi.org/project/bt-dynamic/) from PyPI) | Production decisions run the same code and same config as the backtest, closing the research/production gap structurally |
+| Data processing | Python + pandas | Same foundation as the backtest engine's indicators; the execution layer adds no numerical code of its own |
+| Broker API | Standard library only (urllib) | Minimal dependencies on the order path; third-party HTTP libraries are a failure point and a supply-chain risk |
+| Scheduling | systemd timers (oneshot) | No resident process: there is no "the process is dead" state, and all state lives in files |
+| Service definition | Nix (`drip-live-service.nix`) | Timers, environment, and the Python environment are pinned declaratively and reproducibly |
+| State | JSONL (append-only) | Auditable with grep/tail; having no database keeps recovery and debugging simple |
 
 ## Design Decisions
 
-要点のみ。全文は [docs/design-decisions.md](docs/design-decisions.md)。
+Highlights only; the full log is in [docs/design-decisions.md](docs/design-decisions.md).
 
-- **バックテストと本番を同一の判定にする**: 判定はバックテストエンジンの同じ関数を同じ config で呼ぶ。エンジンの1本ずらし（指標はバー確定時点・エントリーは次バー open）は先読みバイアスを防ぐ形であると同時に、5分足が瞬時に確定しない本番の現実に合わせた形であり、これによって検証と運用の約定条件が一致する
-- **建玉はブローカーに問う**: ローカルで建玉を計算・保持するのは一見簡単に見えてロジックが難しすぎる、というのが本番で得た結論。毎回エントリーしてネットアウトはブローカーに任せ、OCO の量も API の建玉から計算する
-- **OCO は約定後に照合して揃える**: 配置済みを信じず、実行のたびに建玉と突き合わせて古い注文を掃除し不足だけを置く。途中失敗やレート制限があっても次の実行で自己修復する
-- **常駐プロセスを持たない**: 全スクリプトが oneshot で走り切る。「死んでいるのに気づかない」状態を持たず、同時実行はロックでなく冪等キーの照合で防ぐ
-- **把握しきれる大きさに保つ**: 実弾を任せる系は、機能の網羅より一人の人間が全体を読み切れることを優先する。判定・発注・決済・失敗時の挙動が一晩で追える大きさに収めてある
+- **Backtest and production share one decision**: decisions call the backtest engine's own functions with the same config. The engine's one-bar shift (indicators at bar close, entry at the next bar's open) kills lookahead bias and simultaneously matches the live reality that a 5-minute bar is not instantly final — so validated and executed fill conditions coincide
+- **Ask the broker for the position**: computing and holding position state locally looks easy and turns out to be too hard to get right — that was the production lesson. Enter on every signal, let the broker net out, and size the OCO from the position the API reports
+- **OCO reconciles after the fill**: never trust that brackets are placed; every run compares them against the current position, cancels stale orders, and places only what is missing. Partial failures and rate limits self-heal on the next run
+- **No resident processes**: every script runs oneshot to completion. There is no "dead but unnoticed" state, and concurrency is handled by idempotency keys, not locks
+- **Keep it small enough to hold in your head**: a system trusted with real money prioritizes one person being able to read all of it over feature completeness. Decisions, orders, closes, and failure behavior fit in one evening of reading
 
 ## Scope
 
 **Focus**
 
-- 検証済み戦略の無人実弾実行と、その安全設計（冪等性・dry_run・フェイルセーフ）
-- 単一銘柄・単一ポジション・ブラケット注文（OCO）の運用
-- systemd + Nix による宣言的なスケジューリング
+- Unattended live execution of a validated strategy, and its safety design (idempotency, dry_run, fail-safes)
+- Single instrument, single position, bracket (OCO) orders
+- Declarative scheduling with systemd + Nix
 
 **Out of Scope**
 
-- 戦略の実値・成績・銘柄（config / env の外部注入。リポにもドキュメントにも置かない）
-- 実ブローカーの特定情報（名前・URL・デフォルト値）
-- 監視ダッシュボード・損益分析（前身では持っていたが、実行層の関心事ではないため捨てた）
-- マルチ銘柄・複数ポジション・部分決済
+- Production strategy values, results, or instruments (externally injected; never in the repo or docs)
+- Identifying information about the actual broker (name, URLs, defaults)
+- Monitoring dashboards and P/L analytics (the predecessor had them; they are not the execution layer's concern)
+- Multiple instruments, multiple positions, partial closes
 
 ## Configuration
 
-`$DRIP_LIVE_DATA/env/.env.trade.base` に接続情報を書く（**以下はすべてダミー値**）:
+Put connection settings in `$DRIP_LIVE_DATA/env/.env.trade.base` (**all values below are dummies**):
 
 ```
 ACCOUNT_KEY=xxxx
@@ -141,25 +141,25 @@ RR_PIPS_SL=10
 BT_DYNAMIC_CONFIG=/path/to/your/config.json
 ```
 
-接続先 URL はコードにデフォルトを持たない。env に書かなければ動かない設計である。
+There are no default URLs in the code: if the env files don't provide them, nothing runs.
 
-`$DRIP_LIVE_DATA/env/.env.drip_live` で発注を制御する:
+Order sending is controlled by `$DRIP_LIVE_DATA/env/.env.drip_live`:
 
 ```
-ENABLE_EXEC_REQUESTS=0   # dry_run（既定）。1 で実発注
+ENABLE_EXEC_REQUESTS=0   # dry_run (default). Set to 1 for live orders
 LOT_BASE=0.1
 ```
 
-戦略パラメータ（閾値・TP/SL・判定間隔・セッション時刻）は `$BT_DYNAMIC_CONFIG` の config JSON。形式はバックテストエンジンと同一で、[examples/config.json](examples/config.json) が教科書的ダミー値の見本。
+Strategy parameters (thresholds, TP/SL, decision interval, session hours) live in the config JSON pointed to by `$BT_DYNAMIC_CONFIG`, in the same format the backtest engine reads. [examples/config.json](examples/config.json) shows textbook placeholder values.
 
 ### Kill Switch
 
-`$DRIP_LIVE_DATA/state/halt_flags.jsonl` に追記する:
+Append to `$DRIP_LIVE_DATA/state/halt_flags.jsonl`:
 
 ```
-{"ts": "2026-01-05T09:00:00Z"}                                    # その UTC 日を停止
-{"start": "2026-01-05T12:00:00Z", "end": "2026-01-05T14:00:00Z"}  # 時間帯を停止
-{"start": "2026-01-05T12:00:00Z"}                                 # 以降ずっと停止
+{"ts": "2026-01-05T09:00:00Z"}                                    # halt that whole UTC day
+{"start": "2026-01-05T12:00:00Z", "end": "2026-01-05T14:00:00Z"}  # halt a window
+{"start": "2026-01-05T12:00:00Z"}                                 # halt from then on
 ```
 
 ### systemd (NixOS / home-manager)
@@ -171,18 +171,18 @@ services.drip-live = {
   appRoot = "/home/youruser/drip-live";
   dataRoot = "/home/youruser/drip_live_data";
   marketDataRoot = "/home/youruser/market_data";
-  orchestrator = true;   # 月-金 30分ごと（セッション内）
-  haltCheck = true;      # 月-金 5分ごと
-  eodClose = true;       # 月-金 セッション終了時から1時間、成功するまで5分ごと
-  tokenRefresh = true;   # 常時 5分ごと
-  fetchBars = true;      # 常時 5分ごと
+  orchestrator = true;   # Mon-Fri, every 30 min during the session
+  haltCheck = true;      # Mon-Fri, every 5 min
+  eodClose = true;       # Mon-Fri, every 5 min for an hour from session end, until it succeeds
+  tokenRefresh = true;   # every 5 min, always
+  fetchBars = true;      # every 5 min, always
 };
 ```
 
 ## Development
 
 ```bash
-nix-shell --run "PYTHONPATH=. pytest tests -q"   # Nix なし: pip install -r requirements.txt pytest
+nix-shell --run "PYTHONPATH=. pytest tests -q"   # without Nix: pip install -r requirements.txt pytest
 ```
 
-テストは冪等な送信ゲート・強制決済・損切り注文の配置・キルスイッチ判定・バー読込・戦略の判定ゲートを、一時ディレクトリ + 合成データだけで検証する（ネットワーク・資格情報不要）。CI も同じものを回す。
+The tests cover the idempotent send gate, forced close, stop placement, kill-switch evaluation, bar loading, and the strategy's decision gates — all against temporary directories and synthetic data (no network, no credentials). CI runs the same suite.
