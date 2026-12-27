@@ -45,4 +45,4 @@ Nix を使わない環境（CI 等）は `pip install -r requirements.txt pytest
 
 ## 検証手段
 
-PR 前に `nix-shell --run "PYTHONPATH=. pytest tests -q"` を通す（25件・ネットワーク/資格情報不要）。CI（`.github/workflows/ci.yml`）は pip で同じものを回す。実弾経路・systemd 反映の確認は user が行う。
+PR 前に `nix-shell --run "PYTHONPATH=. pytest tests -q"` を通す（ネットワーク/資格情報不要）。CI（`.github/workflows/ci.yml`）は pip で同じものを回す。実弾経路・systemd 反映の確認は user が行う。

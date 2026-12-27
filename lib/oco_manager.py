@@ -74,6 +74,12 @@ def _cancel_all_oco_orders(instrument_id, extp, exts):
     return cancelled
 
 
+def cancel_orphans(instrument_id):
+    return _cancel_all_oco_orders(
+        instrument_id, f"OCO-AVG-{instrument_id}-LIM", f"OCO-AVG-{instrument_id}-STP"
+    )
+
+
 def _place_with_429_retry(place_fn, acct, instrument_id, asset_type, side, amt, price, ext_ref, max_retries=3):
     for attempt in range(max_retries + 1):
         rc, cid, body = place_fn(acct, instrument_id, asset_type, side, amt, price, ext_ref)
@@ -117,7 +123,7 @@ def ensure(instrument_id=None, asset_type=None):
     print(f"oco_manager: net={net} avg={avg} acct={acct[:8]}...")
 
     if net == 0:
-        stale = _cancel_all_oco_orders(instrument_id, extp, exts)
+        stale = cancel_orphans(instrument_id)
         return {"status": "no_net", "stale_cancelled": stale}
 
     amt = abs(int(net))
@@ -206,16 +212,7 @@ def ensure(instrument_id=None, asset_type=None):
                 cur = oe.round_tick(cur - step if net_dir == "Buy" else cur + step, tick)
                 time.sleep(0.3)
 
+    if res["stop"] and int(res["stop"]["rc"]) not in (200, 201):
+        res["status"] = "error"
+        res["reason"] = "stop_not_placed"
     return res
-
-
-class OcoManager:
-    def __init__(self, acct_key=None, instrument_id=None, asset_type=None):
-        self.acct_key = acct_key
-        self.instrument_id = instrument_id
-        self.asset_type = asset_type
-
-    def ensure(self):
-        if self.acct_key:
-            os.environ["ACCOUNT_KEY"] = str(self.acct_key)
-        return ensure(self.instrument_id, self.asset_type)

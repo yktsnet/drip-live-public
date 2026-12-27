@@ -7,7 +7,7 @@ drip-live/
 │   ├── build_signal.py           # バー読込 → 戦略判定 → signal.jsonl 追記。ブローカー非接続
 │   ├── sender_gate.py            # 最新シグナルを冪等に発注し sent.jsonl に記録。dry_run 既定
 │   ├── halt_check.py             # halt フラグ検知 → 全決済（5分ごと）
-│   ├── eod_close.py              # セッション終了時の強制全決済（日次）
+│   ├── eod_close.py              # セッション終了時の強制全決済（成功するまで1時間、5分ごと）
 │   ├── token_refresh.py          # アクセストークンのリフレッシュ（5分ごと）
 │   └── fetch_bars.py             # 5分足の取得・保存（5分ごと）
 ├── lib/                        # 自己完結ライブラリ

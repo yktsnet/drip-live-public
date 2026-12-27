@@ -1,7 +1,8 @@
 """Kill-switch check: while a halt flag is active, force-close everything.
 
 Runs every 5 minutes. Each 5-minute slot is recorded in
-``state/halt_log.jsonl`` so a rerun inside the same slot is a no-op.
+``state/halt_log.jsonl`` so a rerun inside the same slot is a no-op once the
+close has succeeded.
 """
 from __future__ import annotations
 
@@ -49,7 +50,7 @@ def _is_done(path: Path, key: str) -> bool:
             continue
         try:
             rec = json.loads(line)
-            if rec.get("key") == key:
+            if rec.get("key") == key and rec["extra"]["ok"]:
                 return True
         except Exception:
             continue
@@ -80,6 +81,7 @@ def _close_all() -> bool:
         reason = str(e).split()[0] if str(e).strip() else "error"
         if reason in ("NoPos", "NoAmt"):
             return True
+        print(f"halt_check: close failed: {e}", file=sys.stderr)
         return False
 
 

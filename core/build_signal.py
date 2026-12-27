@@ -83,12 +83,7 @@ def build_signal() -> dict | None:
     if _is_halted(now):
         return None
 
-    try:
-        df_bars = bar_loader.load_bars()
-    except ValueError as exc:
-        print(f"build_signal: {exc}", file=sys.stderr)
-        return None
-
+    df_bars = bar_loader.load_bars()
     signal = decide(df_bars, now)
     if signal is None:
         return None
@@ -113,7 +108,11 @@ def build_signal() -> dict | None:
 
 
 def main() -> int:
-    build_signal()
+    try:
+        build_signal()
+    except ValueError as exc:
+        print(f"build_signal: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

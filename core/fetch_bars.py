@@ -8,6 +8,7 @@ import argparse
 import datetime
 import json
 import os
+import sys
 from pathlib import Path
 
 from lib.chart_client import ChartClient
@@ -16,15 +17,16 @@ from lib import paths
 UTC = datetime.timezone.utc
 
 
-def _fetch_range_bars(client: ChartClient, instrument_id: int, start_dt: datetime.datetime) -> list:
+def _fetch_range_bars(client: ChartClient, instrument_id: int, start_dt: datetime.datetime) -> list | None:
+    """Return None if the request itself failed, [] if there are just no bars (e.g. market closed)."""
     s_dt = start_dt.replace(microsecond=0)
     s_str = s_dt.isoformat().replace("+00:00", "Z")
     print(f"Fetching {s_str}")
     try:
         data = client.get_chart_data(instrument_id, s_str, None, horizon=5)
     except Exception as e:
-        print(f"[WARN] Failed request for {s_str}: {e}")
-        return []
+        print(f"[WARN] Failed request for {s_str}: {e}", file=sys.stderr)
+        return None
 
     if not data:
         return []
@@ -71,18 +73,18 @@ def _write_by_day(bars_dir: Path, rows: list) -> None:
         tmp_path.replace(path)
 
 
-def run(mode: str = "today", years: int = 5) -> None:
+def run(mode: str = "today", years: int = 5) -> int:
     instrument_id = os.environ.get("INSTRUMENT_ID")
     if not instrument_id:
-        print("[error] missing INSTRUMENT_ID in env")
-        return
+        print("[error] missing INSTRUMENT_ID in env", file=sys.stderr)
+        return 1
     instrument_id = int(instrument_id)
 
     try:
         client = ChartClient()
     except Exception as e:
-        print(f"Failed to initialize ChartClient: {e}")
-        return
+        print(f"Failed to initialize ChartClient: {e}", file=sys.stderr)
+        return 1
 
     now = datetime.datetime.now(UTC)
 
@@ -107,17 +109,24 @@ def run(mode: str = "today", years: int = 5) -> None:
             end_dt = min(next_month, now)
             print(f"Running SPECIFIED MONTH mode: {mode}")
         except ValueError:
-            print(f"Unknown mode or invalid date format: {mode}")
-            return
+            print(f"Unknown mode or invalid date format: {mode}", file=sys.stderr)
+            return 2
 
     bars_dir = paths.get_bars_dir()
+    failed = 0
     current_start = start_dt
     while current_start < end_dt:
         chunk_end = min(current_start + datetime.timedelta(days=1), end_dt)
         rows = _fetch_range_bars(client, instrument_id, current_start)
-        if rows:
+        if rows is None:
+            failed += 1
+        elif rows:
             _write_by_day(bars_dir, rows)
         current_start = chunk_end
+    if failed:
+        print(f"Failed requests: {failed}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main() -> int:
@@ -125,8 +134,7 @@ def main() -> int:
     parser.add_argument("mode", nargs="?", default="today", help="today, month, backfill, or YYYY-MM")
     parser.add_argument("--years", type=int, default=5, help="Years to backfill")
     args = parser.parse_args()
-    run(args.mode, args.years)
-    return 0
+    return run(args.mode, args.years)
 
 
 if __name__ == "__main__":

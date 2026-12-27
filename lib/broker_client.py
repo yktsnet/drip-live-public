@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import os
 import ssl
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, Tuple
 
@@ -46,6 +48,10 @@ def _make_req(
         return 0, {"error": str(e)}, {}
 
 
+class BrokerQueryError(RuntimeError):
+    """A lookup got no usable answer. Never treat it as "nothing there"."""
+
+
 def _api_base(env: dict) -> str:
     base = (env.get("BROKER_API_BASE") or "").strip().rstrip("/")
     if not base:
@@ -69,6 +75,24 @@ def _token_or_load(token: str | None) -> str:
     from lib import token_io
 
     return token_io.get_access_token()
+
+
+def _query(token: str | None, path: str, params: dict) -> dict:
+    """GET a list from the broker. Lookups have no side effects, so temporary failures are retried."""
+    token = _token_or_load(token)
+    env = env_auth.load_trade_env()
+    query = urllib.parse.urlencode({"AccountKey": env.get("ACCOUNT_KEY"), **params})
+    url = f"{_api_base(env)}{path}?{query}"
+    headers = {"Authorization": f"Bearer {token}"}
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.5)
+        code, data, _ = _make_req(url, "GET", headers)
+        if code == 200 and isinstance(data, dict) and isinstance(data.get("Data"), list):
+            return data
+        if code != 0 and code != 429 and code < 500:
+            break
+    raise BrokerQueryError(f"lookup failed: {path} status={code}")
 
 
 def get_lot_size() -> int:
@@ -109,48 +133,6 @@ def place_market_order(
     return code, data
 
 
-def get_net_position_qty(token: str) -> float:
-    env = env_auth.load_trade_env()
-    api_base = _api_base(env)
-    account_key = env.get("ACCOUNT_KEY")
-    instrument_id = _instrument_id(env)
-    url = (
-        f"{api_base}/port/v1/netpositions/me?AccountKey={account_key}"
-        f"&FieldGroups=NetPositionBase,NetPositionView&Uic={instrument_id}"
-    )
-    headers = {"Authorization": f"Bearer {token}"}
-    code, data, _ = _make_req(url, "GET", headers)
-    if code != 200:
-        return 0.0
-    for pos in (data or {}).get("Data", []):
-        base = pos.get("NetPositionBase") or {}
-        pos_id = base.get("Uic")
-        if pos_id is not None and int(pos_id) == instrument_id:
-            amount = base.get("Amount")
-            direction = base.get("OpeningDirection")
-            if amount is not None and direction:
-                amt = abs(float(amount))
-                if direction == "Sell":
-                    amt = -amt
-                return amt
-    return 0.0
-
-
-def get_price(
-    account_key: str, instrument_id: int, asset_type: str
-) -> Tuple[int, str, Dict[str, Any]]:
-    env = env_auth.load_trade_env()
-    api_base = _api_base(env)
-    token = _token_or_load(None)
-    url = (
-        f"{api_base}/trade/v1/infoprices?Uic={instrument_id}&AssetType={asset_type}"
-        f"&AccountKey={account_key}&FieldGroups=Quote"
-    )
-    headers = {"Authorization": f"Bearer {token}"}
-    code, data, resp_headers = _make_req(url, "GET", headers)
-    return code, resp_headers.get("X-Correlation", ""), data
-
-
 def cancel_order(
     order_id: str, instrument_id: int, reason: str = ""
 ) -> Tuple[int, str, Dict[str, Any]]:
@@ -165,47 +147,27 @@ def cancel_order(
 
 
 def list_open_orders(token=None):
-    token = _token_or_load(token)
-    env = env_auth.load_trade_env()
-    api_base = _api_base(env)
-    account_key = env.get("ACCOUNT_KEY")
-    url = (
-        f"{api_base}/port/v1/orders/me?AccountKey={account_key}"
-        f"&Status=Working&FieldGroups=DisplayAndFormat,ExchangeInfo"
+    return _query(
+        token,
+        "/port/v1/orders/me",
+        {"Status": "Working", "FieldGroups": "DisplayAndFormat,ExchangeInfo"},
     )
-    headers = {"Authorization": f"Bearer {token}"}
-    code, data, _ = _make_req(url, "GET", headers)
-    if code != 200:
-        return {"Data": [], "error": f"HTTP {code}"}
-    return data
 
 
 def get_netposition(token, instrument_id):
-    token = _token_or_load(token)
-    env = env_auth.load_trade_env()
-    api_base = _api_base(env)
-    account_key = env.get("ACCOUNT_KEY")
-    url = (
-        f"{api_base}/port/v1/netpositions/me?AccountKey={account_key}"
-        f"&FieldGroups=NetPositionBase,NetPositionView&Uic={instrument_id}"
+    return _query(
+        token,
+        "/port/v1/netpositions/me",
+        {"FieldGroups": "NetPositionBase,NetPositionView", "Uic": instrument_id},
     )
-    headers = {"Authorization": f"Bearer {token}"}
-    _, data, _ = _make_req(url, "GET", headers)
-    return data
 
 
 def get_netpositions_me(token=None):
-    token = _token_or_load(token)
-    env = env_auth.load_trade_env()
-    api_base = _api_base(env)
-    account_key = env.get("ACCOUNT_KEY")
-    url = (
-        f"{api_base}/port/v1/netpositions/me?AccountKey={account_key}"
-        f"&FieldGroups=NetPositionBase,NetPositionView"
+    return _query(
+        token,
+        "/port/v1/netpositions/me",
+        {"FieldGroups": "NetPositionBase,NetPositionView"},
     )
-    headers = {"Authorization": f"Bearer {token}"}
-    _, data, _ = _make_req(url, "GET", headers)
-    return data
 
 
 def _place_bracket(order_type, account_key, instrument_id, asset_type, side, amount, price, ext_ref):
@@ -236,14 +198,3 @@ def place_limit(account_key, instrument_id, asset_type, side, amount, price, ext
 
 def place_stop(account_key, instrument_id, asset_type, side, amount, price, ext_ref):
     return _place_bracket("Stop", account_key, instrument_id, asset_type, side, amount, price, ext_ref)
-
-
-def get_positions_me(token=None):
-    token = _token_or_load(token)
-    env = env_auth.load_trade_env()
-    api_base = _api_base(env)
-    account_key = env.get("ACCOUNT_KEY")
-    url = f"{api_base}/port/v1/positions/me?AccountKey={account_key}"
-    headers = {"Authorization": f"Bearer {token}"}
-    _, data, _ = _make_req(url, "GET", headers)
-    return data
