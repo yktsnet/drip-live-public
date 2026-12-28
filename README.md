@@ -43,7 +43,7 @@ flowchart TD
         BARS[("📈 bars/*.jsonl")] --> BS["🧠 build_signal<br/>decide()"]
     end
 
-    BS --> SIG[/"📝 signal.jsonl<br/>append-only, the only contact point"/]
+    BS --> SIG[/"📝 signal.jsonl<br/>append-only, the only link"/]
 
     subgraph online["talks to the broker"]
         SG{"🚦 sender_gate"} --> SENT[("📒 sent.jsonl")]
@@ -80,7 +80,7 @@ flowchart TD
 - **dry_run by default**: `ENABLE_EXEC_REQUESTS=0` is the default. Switching to live is one line in an env file, no restart required. If you forget to switch, no orders are sent
 - **Layered fail-safes**: an OCO (TP/SL) bracket placed right after entry, a forced end-of-day close at the session cutoff, and an external kill switch. If any one layer dies, the others still flatten the position
 - **Kill switch**: append one line to `state/halt_flags.jsonl` and signal generation stops and open positions are force-closed within 5 minutes. The writer can be an anomaly detector or a human with a text editor; the interface is that minimal on purpose
-- **Never report failure as success**: when positions cannot be queried, that is a failure, not "no positions", and existing stop orders are left alone. A forced close is retried until it succeeds, and a stop order that cannot be placed is a failure
+- **Never report failure as success**: when positions cannot be queried, that is a failure, not "no positions", and existing stop orders are left alone. A failed forced close is retried every 5 minutes (the EOD close for an hour from session end, the kill switch for as long as the halt flag is active), and a stop order that cannot be placed is a failure
 - **Signals expire**: a signal is not sent once 30 minutes have passed since its decision slot
 - **Operational discipline**: every state file is written atomically (`.tmp` → `os.replace`) and append-only. The EOD close and the kill-switch check are also idempotent, using date keys and slot keys
 

@@ -39,9 +39,9 @@ def _cancel_stale_orders(instrument_id, existing, amt, extp, exts):
                 cancelled += 1
                 print(f"oco_manager: cancelled stale order {oid} (amt={o['amt']} != net={amt})")
             else:
-                print(f"oco_manager: cancel failed order {oid} rc={rc}")
+                print(f"oco_manager: failed to cancel order {oid} rc={rc}")
         except Exception as e:
-            print(f"oco_manager: cancel error order {oid}: {e}")
+            print(f"oco_manager: failed to cancel order {oid}: {e}")
     return cancelled
 
 
@@ -67,9 +67,9 @@ def _cancel_all_oco_orders(instrument_id, extp, exts):
                 cancelled += 1
                 print(f"oco_manager: cancelled orphan order {oid} (no net position)")
             else:
-                print(f"oco_manager: cancel orphan failed {oid} rc={rc}")
+                print(f"oco_manager: failed to cancel orphan order {oid} rc={rc}")
         except Exception as e:
-            print(f"oco_manager: cancel orphan error {oid}: {e}")
+            print(f"oco_manager: failed to cancel orphan order {oid}: {e}")
         time.sleep(0.3)
     return cancelled
 
